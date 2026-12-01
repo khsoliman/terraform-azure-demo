@@ -1,0 +1,54 @@
+# Manual smoke test: can GitHub Actions log in to Azure with OIDC, write to the
+# resource group, and read/write the Terraform state container?
+# Run it after each bootstrap (for example a new lab session): Actions > Azure access check > Run workflow.
+name: Azure access check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write # required to request the OIDC token
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      RG: ${{ vars.RESOURCE_GROUP }}
+      SA: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource group
+        run: az group show --name "$RG" --query "{name:name, location:location}" -o table
+
+      - name: Roles assigned to this identity (may be hidden in restricted labs)
+        continue-on-error: true
+        run: |
+          az role assignment list --assignee "${{ secrets.AZURE_CLIENT_ID }}" --all \
+            --query "[].{role:roleDefinitionName, scope:scope}" -o table
+
+      - name: Write test - create and delete an empty NSG in the resource group
+        continue-on-error: true
+        run: |
+          az network nsg create --resource-group "$RG" --name gh-access-check-nsg -o none
+          az network nsg delete --resource-group "$RG" --name gh-access-check-nsg
+          echo "Resource group write: OK"
+
+      - name: State container - write, read, delete a test blob (Entra ID auth)
+        continue-on-error: true
+        run: |
+          echo "access check $(date -u +%FT%TZ)" > probe.txt
+          az storage blob upload --account-name "$SA" --container-name "$CONTAINER" \
+            --name gh-access-check.txt --file probe.txt --auth-mode login --overwrite -o none
+          az storage blob show --account-name "$SA" --container-name "$CONTAINER" \
+            --name gh-access-check.txt --auth-mode login --query name -o tsv
+          az storage blob delete --account-name "$SA" --container-name "$CONTAINER" \
+            --name gh-access-check.txt --auth-mode login
+          echo "State container read/write: OK"
