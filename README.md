@@ -1,6 +1,6 @@
 # terraform-azure-demo
 
-Terraform and Ansible working together on Azure: a GitHub Actions pipeline builds Linux VMs with Terraform, waits for a manual approval, then configures them with Ansible (Apache and a demo page).
+Terraform and Ansible working together on Azure: a GitHub Actions pipeline builds a Linux VM and a Windows Server 2022 VM with Terraform, waits for a manual approval, then configures them with Ansible: Apache on Linux (over SSH) and IIS on Windows (over WinRM HTTPS), each serving the same demo page.
 
 It is the Azure/GitHub port of `terraform-proxmox-demo` (Proxmox/GitLab). It runs in a normal subscription or in a restricted lab subscription (tested on a KodeKloud Azure playground).
 
@@ -40,10 +40,11 @@ flowchart LR
 
   subgraph RG["Azure resource group"]
     st[(Storage account<br/>tfstate container)]
-    nsg[NSG 22/80]
+    nsg[NSG 22/80/5986]
     vnet[VNet / subnet]
     pip[Public IP]
     vm[Ubuntu 24.04 VM<br/>Apache]
+    win[Windows Server 2022 VM<br/>IIS]
   end
 
   oidc -->|token exchange| app
@@ -51,11 +52,15 @@ flowchart LR
   gha -->|Terraform state| st
   gha -->|Terraform apply| vm
   gha -->|Ansible over SSH| vm
+  gha -->|Ansible over WinRM HTTPS| win
   vnet --- nsg
   vm --- pip
+  win --- pip
 ```
 
-What Terraform creates (7 resources): VNet, subnet, NSG, NSG-subnet association, and per VM a Standard static public IP, a NIC and the Linux VM. The resource group is either created by Terraform or an existing one is used (`create_resource_group = false`, required in labs).
+What Terraform creates with the defaults (11 resources): VNet, subnet, NSG, NSG-subnet association; per VM a Standard static public IP and a NIC; the Linux VM; the Windows VM and its WinRM setup extension.
+
+**Windows and WinRM:** Azure's built-in `winrm_listener` needs a Key Vault certificate for HTTPS, so a Custom Script Extension runs a PowerShell script at first boot instead. It creates a self-signed certificate, an HTTPS listener on 5986 and a Windows firewall rule (the same approach as the Ansible documentation's WinRM setup example). Ansible connects with NTLM and certificate validation off, as in the Proxmox demo. The resource group is either created by Terraform or an existing one is used (`create_resource_group = false`, required in labs).
 
 ## Repository layout
 
@@ -64,12 +69,12 @@ What Terraform creates (7 resources): VNet, subnet, NSG, NSG-subnet association,
 | `versions.tf` | Terraform and azurerm (`~> 4.0`) requirements, `azurerm` backend (partial config), provider |
 | `variables.tf` | Inputs: region, resource group, network ranges, allowed CIDR, SSH key, image, VM map |
 | `main.tf` | Resource group (create or look up), network, NSG, public IPs, NICs, VMs |
-| `outputs.tf` | `vm_primary_ips` (public IPs for Ansible), `nsg_name`, `resource_group_name`, private IPs, VM IDs |
+| `outputs.tf` | `vm_primary_ips` (Linux), `windows_vm_primary_ips` (Windows), `nsg_name`, `resource_group_name`, private IPs, VM IDs |
 | `.terraform.lock.hcl` | Provider version lock (macOS and Linux checksums). Not state |
 | `terraform.tfvars.example` | Template for local inputs |
 | `backend.hcl.example` | Template for the state backend settings |
 | `bootstrap/bootstrap.sh` | One-time Azure setup: state storage, OIDC federated credentials, role assignments |
-| `ansible/site.yml` | Configures the VMs (Apache, demo page); in-memory inventory from `target_hosts` |
+| `ansible/site.yml` | Configures the VMs: Apache on Linux (`target_hosts`, SSH), IIS on Windows (`windows_target_hosts`, WinRM HTTPS); in-memory inventory |
 | `ansible/provision.yml`, `ansible/destroy.yml` | Local CLI equivalent of the pipeline (Terraform via `cloud.terraform`) |
 | `.github/workflows/terraform.yml` | Main pipeline |
 | `.github/workflows/azure-access-check.yml` | Manual smoke test of the Azure login and permissions |
@@ -103,9 +108,9 @@ References: Microsoft Learn, "Use GitHub Actions to connect to Azure" and "Workl
 | Job | Runs on | What it does |
 |---|---|---|
 | `validate` | every push / PR | `terraform fmt -check`, `terraform validate`, Ansible syntax check. No Azure access |
-| `plan` | push to `main`, same-repo PRs, Run workflow | `terraform plan -detailed-exitcode`; plan shown in the run summary; plan file uploaded (1 day) |
-| `apply` | `main` only, when the plan has changes | Waits for approval (`production` environment), then applies the saved plan |
-| `configure` | `main` only, after apply (or when there were no infra changes) | Reads VM IPs from state, adds a temporary NSG rule for the runner IP (22/80), runs `ansible/site.yml`, removes the rule |
+| `plan` | push to `main`, same-repo PRs, Run workflow | `terraform plan -detailed-exitcode`; plan shown in the run summary; plan file encrypted (AES-256, `TFPLAN_PASSPHRASE`) and uploaded (1 day) |
+| `apply` | `main` only, when the plan has changes | Waits for approval (`production` environment), decrypts and applies the saved plan |
+| `configure` | `main` only, after apply (or when there were no infra changes) | Reads Linux and Windows IPs from state, adds a temporary NSG rule for the runner IP (22/80/5986), installs Ansible with `pywinrm`, runs `ansible/site.yml`, removes the rule |
 
 | Trigger | Result |
 |---|---|
@@ -123,7 +128,7 @@ Only one run touches the state at a time (`concurrency: terraform-state`); a lat
 |---|---|---|
 | 1 | Run `bootstrap/bootstrap.sh` | Azure Cloud Shell (Bash) |
 | 2 | Create the `production` environment with a required reviewer, deployment branch `main` | GitHub repo settings |
-| 3 | Generate a demo SSH key pair | Local |
+| 3 | Generate a demo SSH key pair, a Windows admin password and a plan passphrase | Local |
 | 4 | Set secrets and variables (see [Configuration reference](#configuration-reference)) | GitHub repo settings or `gh` |
 | 5 | Run **Azure access check** | GitHub Actions |
 | 6 | Push to `main` or Run workflow `action=apply`, then approve | GitHub Actions |
@@ -136,11 +141,13 @@ Only one run touches the state at a time (`concurrency: terraform-state`); a lat
 
 The script creates the state resource group, storage account, container, app registration and role assignments, and prints the values for GitHub. Set `CREATE_RESOURCE_GROUP=true` (or leave it unset) and do not set `RESOURCE_PROVIDER_REGISTRATIONS`.
 
-**SSH key** (step 3):
+**SSH key, Windows password and plan passphrase** (step 3):
 
 ```bash
 ssh-keygen -t ed25519 -N '' -C tf-azure-demo -f ~/.ssh/tf_azure_demo_ed25519
 ```
+
+The Windows password must be 12-123 characters with upper case, lower case, a digit and a special character. Keep a copy if you want to RDP to the VM; GitHub secrets cannot be read back. In this setup both values are kept in `~/.config/tf-azure-demo/` (mode 600) on the machine that generated them.
 
 ## New lab runbook
 
@@ -179,7 +186,7 @@ gh variable set TFSTATE_STORAGE_ACCOUNT -R $R -b <TFSTATE_STORAGE_ACCOUNT>
 gh variable set RESOURCE_GROUP -R $R -b <lab resource group>
 ```
 
-Unchanged between labs: `TFSTATE_CONTAINER`, `TFSTATE_KEY`, `CREATE_RESOURCE_GROUP=false`, `RESOURCE_PROVIDER_REGISTRATIONS=none`, the SSH key secrets. Check `ALLOWED_SOURCE_CIDR` still matches your public IP:
+Unchanged between labs: `TFSTATE_CONTAINER`, `TFSTATE_KEY`, `CREATE_RESOURCE_GROUP=false`, `RESOURCE_PROVIDER_REGISTRATIONS=none`, the SSH key secrets, `WINDOWS_ADMIN_PASSWORD`, `TFPLAN_PASSPHRASE`. Check `ALLOWED_SOURCE_CIDR` still matches your public IP:
 
 ```bash
 gh variable set ALLOWED_SOURCE_CIDR -R khsoliman/terraform-azure-demo -b "$(curl -fsS https://api.ipify.org)/32"
@@ -202,7 +209,7 @@ gh variable set ALLOWED_SOURCE_CIDR -R khsoliman/terraform-azure-demo -b "$(curl
 
 Actions > Terraform > Run workflow, `action=destroy`, review the destroy plan in the run summary, approve `production`.
 
-With `create_resource_group = false` the lab's resource group and the state storage account are kept; only the 7 demo resources are removed.
+With `create_resource_group = false` the lab's resource group and the state storage account are kept; only the demo resources (11 with the defaults) are removed.
 
 ## Running locally
 
@@ -222,6 +229,8 @@ Or the full flow with an approval prompt:
 cd ansible && SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519 ansible-playbook provision.yml
 ```
 
+For Windows hosts, Ansible needs `pywinrm` (`pipx inject ansible-core pywinrm`) and `WINDOWS_ADMIN_PASSWORD` (or `TF_VAR_windows_admin_password`) in the environment. The Ansible docs warn that WinRM from macOS often fails; set `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=yes` or run from Linux/Cloud Shell.
+
 Your user needs data access to the state container (Storage Blob Data Contributor or equivalent). Your public IP must be in `allowed_source_cidr` for Ansible to reach the VMs.
 
 ## Configuration reference
@@ -235,6 +244,8 @@ Your user needs data access to the state container (Storage Blob Data Contributo
 | `AZURE_SUBSCRIPTION_ID` | Subscription ID |
 | `SSH_PUBLIC_KEY` | Public key injected into the VMs |
 | `SSH_PRIVATE_KEY` | Matching private key, used by Ansible in the `configure` job |
+| `WINDOWS_ADMIN_PASSWORD` | Local admin password for the Windows VMs; Terraform and Ansible (WinRM) |
+| `TFPLAN_PASSPHRASE` | Encrypts the plan artifact (plan files contain sensitive values in clear) |
 
 The three Azure IDs are not credentials; they are secrets so they are masked in this public repository's logs.
 
@@ -266,7 +277,12 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 | `vm_user` | `azureuser` | |
 | `ssh_public_key` | required | Password login is disabled |
 | `image` | Canonical `ubuntu-24_04-lts` `server` `latest` | |
-| `vms` | `{ "tf-test-01" = {} }` | Per VM: `size` (`Standard_B2s`), `os_disk_type` (`Standard_LRS`) |
+| `vms` | `{ "tf-test-01" = {} }` | Linux VMs. Per VM: `size` (`Standard_B2s`), `os_disk_type` (`Standard_LRS`) |
+| `windows_vms` | `{ "tf-win-01" = {} }` | Windows VMs, names max 15 characters, `{}` for none. Per VM: `size` (`Standard_B2ms`), `os_disk_type` |
+| `windows_admin_username` | `azureadmin` | Reserved names (administrator, admin, root, ...) are rejected by Azure |
+| `windows_admin_password` | none | Required when `windows_vms` is not empty; sensitive |
+| `windows_image` | `MicrosoftWindowsServer` `WindowsServer` `2022-datacenter-azure-edition` `latest` | |
+| `allow_rdp` | `false` | Opens 3389 from `allowed_source_cidr` |
 
 ## Troubleshooting
 
@@ -279,6 +295,8 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 | `AuthorizationFailed` creating a resource group | Lab does not allow it | `CREATE_RESOURCE_GROUP=false` and `RESOURCE_GROUP=<lab RG>` |
 | Ansible `wait_for` times out on port 22 | NSG rule for the runner missing, or VM not ready | Check the `Allow this runner through the NSG` step; re-run the workflow |
 | Demo page does not open in your browser | Your IP is not `ALLOWED_SOURCE_CIDR` | Update the variable, then re-run so Terraform updates the NSG |
+| Ansible `wait_for` times out on port 5986 | WinRM setup extension failed or still running | Azure portal > VM > Extensions > `winrm-https-setup` status; the script runs once, so change it (or recreate the VM) to rerun |
+| WinRM `ntlm: ... 401` / `credentials were rejected` | Wrong user or password | `WINDOWS_ADMIN_PASSWORD` must match the password the VM was created with; changing the secret later does not change the VM |
 | Image not found | Marketplace offer changed | `az vm image list --publisher Canonical --offer ubuntu-24_04-lts --all -o table` and override `image` |
 
 ## Security notes
@@ -287,6 +305,8 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 - Apply and destroy require approval through the `production` environment, which only accepts deployments from `main`.
 - Fork pull requests stop after `validate` (GitHub gives them no OIDC token or secrets).
 - State storage: Entra ID auth, shared keys disabled (by default), public blob access disabled, TLS 1.2, blob versioning on.
-- NSG allows 22/80 only from `ALLOWED_SOURCE_CIDR`; the runner's IP is allowed only for the duration of the `configure` job.
-- The repository is public: workflow logs and the plan artifact (kept 1 day) can be read by others. Neither contains secrets; variables are printed in clear.
+- NSG allows 22/80/5986 (and 3389 only with `allow_rdp`) from `ALLOWED_SOURCE_CIDR`; the runner's IP is allowed only for the duration of the `configure` job.
+- WinRM uses HTTPS with a self-signed certificate and Ansible skips certificate validation: acceptable for a demo, not for production (use a CA-issued certificate or Key Vault).
+- The Windows admin password is in the Terraform state (as every VM password is); the state container is private and Entra ID-only.
+- The repository is public: workflow logs and artifacts can be read by others. The plan artifact is encrypted because plan files contain sensitive values (the Windows password) in clear; variables are printed in clear in logs.
 - The demo SSH private key is stored only in the `SSH_PRIVATE_KEY` secret and on the machine that generated it.

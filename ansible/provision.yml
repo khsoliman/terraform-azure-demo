@@ -8,6 +8,8 @@
 #   cp ../backend.hcl.example ../backend.hcl            # fill in from the bootstrap output
 #   cp ../terraform.tfvars.example ../terraform.tfvars  # fill in; your IP must be in allowed_source_cidr
 #   export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519
+#   export TF_VAR_windows_admin_password='...'           # also used by Ansible for WinRM
+#   pipx inject ansible-core pywinrm                      # or: pip install pywinrm
 #   ansible-galaxy collection install -r requirements.yml
 #
 # Run:  ansible-playbook provision.yml
@@ -58,10 +60,11 @@
     - name: Collect the new VM addresses from the Terraform outputs
       ansible.builtin.set_fact:
         target_hosts: "{{ tf_apply.outputs.vm_primary_ips.value.values() | list | join(',') }}"
+        windows_target_hosts: "{{ tf_apply.outputs.windows_vm_primary_ips.value.values() | list | join(',') }}"
 
     - name: Show what will be configured
       ansible.builtin.debug:
-        msg: "Terraform created: {{ tf_apply.outputs.vm_primary_ips.value }}"
+        msg: "Linux: {{ tf_apply.outputs.vm_primary_ips.value }}  Windows: {{ tf_apply.outputs.windows_vm_primary_ips.value }}"
 
 # Hand over to the configuration playbook; it reads target_hosts and builds the in-memory inventory.
 - import_playbook: site.yml

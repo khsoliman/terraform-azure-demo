@@ -1,37 +1,68 @@
 ---
-# Usage (no inventory file needed; the target is added in memory):
-#   export VM_USER=azureuser                                  # default
-#   export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519  # key matching TF_VAR_ssh_public_key
-#   ansible-playbook site.yml -e target_hosts=20.1.2.3
-# Several hosts: -e target_hosts=20.1.2.3,20.1.2.4
-# Azure Linux VMs use SSH keys only (password login is disabled by Terraform).
+# Usage (no inventory file needed; the targets are added in memory):
+#   Linux (SSH key):
+#     export VM_USER=azureuser                                  # default
+#     export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519  # key matching TF_VAR_ssh_public_key
+#     ansible-playbook site.yml -e target_hosts=20.1.2.3
+#   Windows (WinRM over HTTPS, port 5986, NTLM; needs pywinrm on the controller):
+#     export WINDOWS_ADMIN_USER=azureadmin                      # default
+#     export WINDOWS_ADMIN_PASSWORD='...'                       # same as TF_VAR_windows_admin_password
+#     ansible-playbook site.yml -e windows_target_hosts=20.1.2.4
+#   Both at once: -e target_hosts=20.1.2.3 -e windows_target_hosts=20.1.2.4 (comma-separate several hosts)
+# macOS controllers: the Ansible docs note WinRM may fail there; set OBJC_DISABLE_INITIALIZE_FORK_SAFETY=yes.
 
-- name: Build an in-memory inventory from the new VM address
+- name: Build an in-memory inventory from the new VM addresses
   hosts: localhost
   gather_facts: false
   connection: local
 
+  vars:
+    linux_hosts: "{{ (target_hosts | default('')).split(',') | map('trim') | select | list }}"
+    windows_hosts: "{{ (windows_target_hosts | default('')).split(',') | map('trim') | select | list }}"
+
   tasks:
     - name: Fail early if no target was given
       ansible.builtin.assert:
-        that: target_hosts is defined and target_hosts | length > 0
-        fail_msg: "Pass the VM address with -e target_hosts=<ip>[,<ip>...]"
+        that: (linux_hosts + windows_hosts) | length > 0
+        fail_msg: "Pass -e target_hosts=<ip>[,<ip>...] (Linux) and/or -e windows_target_hosts=<ip>[,<ip>...] (Windows)"
 
-    - name: Wait for SSH on each new VM
+    - name: Wait for SSH on each Linux VM
       ansible.builtin.wait_for:
         host: "{{ item }}"
         port: 22
         timeout: 300
-      loop: "{{ target_hosts.split(',') | map('trim') | list }}"
+      loop: "{{ linux_hosts }}"
 
-    - name: Add each new VM to the in-memory inventory
+    - name: Add each Linux VM to the in-memory inventory
       ansible.builtin.add_host:
         name: "{{ item }}"
         groups: web
         ansible_user: "{{ lookup('env', 'VM_USER') | default('azureuser', true) }}"
         ansible_ssh_private_key_file: "{{ lookup('env', 'SSH_PRIVATE_KEY_FILE') | default(omit, true) }}"
         ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-      loop: "{{ target_hosts.split(',') | map('trim') | list }}"
+      loop: "{{ linux_hosts }}"
+
+    - name: Wait for WinRM HTTPS on each Windows VM
+      ansible.builtin.wait_for:
+        host: "{{ item }}"
+        port: 5986
+        timeout: 600
+      loop: "{{ windows_hosts }}"
+
+    - name: Add each Windows VM to the in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: windows
+        ansible_connection: winrm
+        ansible_port: 5986
+        ansible_winrm_scheme: https
+        ansible_winrm_transport: ntlm
+        # self-signed certificate created at first boot by the Custom Script Extension
+        ansible_winrm_server_cert_validation: ignore
+        ansible_user: "{{ lookup('env', 'WINDOWS_ADMIN_USER') | default('azureadmin', true) }}"
+        ansible_password: "{{ lookup('env', 'WINDOWS_ADMIN_PASSWORD') | default(lookup('env', 'TF_VAR_windows_admin_password'), true) }}"
+      loop: "{{ windows_hosts }}"
+      no_log: true
 
 - name: Install and configure a web server
   hosts: web
@@ -99,3 +130,49 @@
       ansible.builtin.service:
         name: "{{ web_service }}"
         state: restarted
+
+- name: Install and configure IIS
+  hosts: windows
+
+  vars:
+    web_package: IIS
+    web_root: 'C:\inetpub\wwwroot'
+    page_title: "Built by Terraform, configured by Ansible"
+
+  tasks:
+    - name: Install the IIS web server role
+      ansible.windows.win_feature:
+        name: Web-Server
+        include_management_tools: true
+        state: present
+      register: iis
+
+    - name: Reboot if the role install asks for it
+      ansible.windows.win_reboot:
+      when: iis.reboot_required
+
+    - name: Deploy the home page
+      ansible.windows.win_template:
+        src: index.html.j2
+        dest: '{{ web_root }}\index.html'
+
+    - name: Make sure IIS is running and starts at boot
+      ansible.windows.win_service:
+        name: W3SVC
+        state: started
+        start_mode: auto
+
+    - name: Check the page responds (from the machine running Ansible)
+      ansible.builtin.uri:
+        url: "http://{{ inventory_hostname }}/"
+        return_content: true
+      delegate_to: localhost
+      register: page
+      retries: 5
+      delay: 5
+      until: page.status == 200
+      changed_when: false
+
+    - name: Show the URL to open in a browser
+      ansible.builtin.debug:
+        msg: "Open http://{{ inventory_hostname }}/ in your browser"

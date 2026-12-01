@@ -83,6 +83,59 @@ variable "vms" {
   }
 }
 
+# ---------- Windows ----------
+
+variable "windows_vms" {
+  description = "Windows VMs to create. Key = VM name (also the Windows computer name, max 15 characters). Empty map = no Windows VMs."
+  type = map(object({
+    size         = optional(string, "Standard_B2ms")
+    os_disk_type = optional(string, "Standard_LRS")
+  }))
+  default = {
+    "tf-win-01" = {}
+  }
+
+  validation {
+    condition     = alltrue([for name in keys(var.windows_vms) : length(name) <= 15])
+    error_message = "Windows VM names are used as the computer name and must be 15 characters or fewer."
+  }
+}
+
+variable "windows_admin_username" {
+  description = "Local admin user on the Windows VMs. Azure rejects reserved names such as administrator, admin, root, user, test."
+  type        = string
+  default     = "azureadmin"
+}
+
+variable "windows_admin_password" {
+  description = "Local admin password for the Windows VMs (12-123 characters; upper, lower, digit, special). Set through TF_VAR_windows_admin_password; never commit it."
+  type        = string
+  sensitive   = true
+  default     = null
+}
+
+variable "windows_image" {
+  description = "Windows Marketplace image."
+  type = object({
+    publisher = string
+    offer     = string
+    sku       = string
+    version   = string
+  })
+  default = {
+    publisher = "MicrosoftWindowsServer"
+    offer     = "WindowsServer"
+    sku       = "2022-datacenter-azure-edition"
+    version   = "latest"
+  }
+}
+
+variable "allow_rdp" {
+  description = "Also allow RDP (3389) from allowed_source_cidr to the VMs."
+  type        = bool
+  default     = false
+}
+
 variable "tags" {
   description = "Tags applied to every resource."
   type        = map(string)

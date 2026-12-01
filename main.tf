@@ -65,6 +65,33 @@ resource "azurerm_network_security_group" "vms" {
     source_address_prefix      = var.allowed_source_cidr
     destination_address_prefix = "*"
   }
+
+  security_rule {
+    name                       = "allow-winrm-https"
+    priority                   = 120
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "5986"
+    source_address_prefix      = var.allowed_source_cidr
+    destination_address_prefix = "*"
+  }
+
+  dynamic "security_rule" {
+    for_each = var.allow_rdp ? [1] : []
+    content {
+      name                       = "allow-rdp"
+      priority                   = 130
+      direction                  = "Inbound"
+      access                     = "Allow"
+      protocol                   = "Tcp"
+      source_port_range          = "*"
+      destination_port_range     = "3389"
+      source_address_prefix      = var.allowed_source_cidr
+      destination_address_prefix = "*"
+    }
+  }
 }
 
 resource "azurerm_subnet_network_security_group_association" "vms" {
@@ -74,8 +101,13 @@ resource "azurerm_subnet_network_security_group_association" "vms" {
 
 # ---------- Per-VM resources ----------
 
+locals {
+  # Public IP and NIC are created the same way for Linux and Windows VMs.
+  all_vms = merge(var.vms, var.windows_vms)
+}
+
 resource "azurerm_public_ip" "vm" {
-  for_each = var.vms
+  for_each = local.all_vms
 
   name                = "${each.key}-pip"
   location            = local.rg_location
@@ -83,10 +115,17 @@ resource "azurerm_public_ip" "vm" {
   sku                 = "Standard"
   allocation_method   = "Static" # Standard SKU requires static allocation
   tags                = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = length(setintersection(keys(var.vms), keys(var.windows_vms))) == 0
+      error_message = "A name is used in both vms and windows_vms; VM names must be unique."
+    }
+  }
 }
 
 resource "azurerm_network_interface" "vm" {
-  for_each = var.vms
+  for_each = local.all_vms
 
   name                = "${each.key}-nic"
   location            = local.rg_location
@@ -133,4 +172,82 @@ resource "azurerm_linux_virtual_machine" "vm" {
 
   # The NSG must be attached before Ansible tries to connect.
   depends_on = [azurerm_subnet_network_security_group_association.vms]
+}
+
+# ---------- Windows VMs ----------
+
+resource "azurerm_windows_virtual_machine" "vm" {
+  for_each = var.windows_vms
+
+  name                  = each.key
+  computer_name         = each.key
+  location              = local.rg_location
+  resource_group_name   = local.rg_name
+  size                  = each.value.size
+  network_interface_ids = [azurerm_network_interface.vm[each.key].id]
+  tags                  = var.tags
+
+  admin_username = var.windows_admin_username
+  admin_password = var.windows_admin_password
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = each.value.os_disk_type
+  }
+
+  source_image_reference {
+    publisher = var.windows_image.publisher
+    offer     = var.windows_image.offer
+    sku       = var.windows_image.sku
+    version   = var.windows_image.version
+  }
+
+  depends_on = [azurerm_subnet_network_security_group_association.vms]
+
+  lifecycle {
+    precondition {
+      condition     = var.windows_admin_password != null
+      error_message = "windows_admin_password must be set (TF_VAR_windows_admin_password) when windows_vms is not empty."
+    }
+  }
+}
+
+# The azurerm winrm_listener block needs a Key Vault certificate for HTTPS, so the HTTPS listener
+# is created at first boot by the Custom Script Extension instead (self-signed certificate, as in
+# the Ansible documentation's WinRM setup example). Ansible connects with certificate validation off.
+locals {
+  winrm_https_setup = <<-EOT
+    $ErrorActionPreference = 'Stop'
+    $existing = Get-ChildItem -Path WSMan:\localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTPS' }
+    if (-not $existing) {
+      $cert = New-SelfSignedCertificate -CertStoreLocation 'Cert:\LocalMachine\My' -DnsName $env:COMPUTERNAME `
+        -Subject "CN=$env:COMPUTERNAME" -NotAfter (Get-Date).AddYears(1) -Provider 'Microsoft Software Key Storage Provider'
+      New-Item -Path WSMan:\localhost\Listener -Address * -Transport HTTPS -Port 5986 `
+        -CertificateThumbPrint $cert.Thumbprint -Enabled $true -Force | Out-Null
+    }
+    if (-not (Get-NetFirewallRule -Name 'WinRM-HTTPS-In' -ErrorAction SilentlyContinue)) {
+      New-NetFirewallRule -Name 'WinRM-HTTPS-In' -DisplayName 'Windows Remote Management (HTTPS-In)' `
+        -Direction Inbound -LocalPort 5986 -Protocol TCP -Profile Any -Action Allow | Out-Null
+    }
+    # Local admin accounts keep full rights over remote sessions (needed for NTLM with local accounts).
+    New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' `
+      -Name LocalAccountTokenFilterPolicy -Value 1 -PropertyType DWord -Force | Out-Null
+    exit 0
+  EOT
+}
+
+resource "azurerm_virtual_machine_extension" "winrm_https" {
+  for_each = var.windows_vms
+
+  name                 = "winrm-https-setup"
+  virtual_machine_id   = azurerm_windows_virtual_machine.vm[each.key].id
+  publisher            = "Microsoft.Compute"
+  type                 = "CustomScriptExtension"
+  type_handler_version = "1.10"
+  tags                 = var.tags
+
+  # -EncodedCommand (UTF-16LE base64) avoids quoting problems inside commandToExecute.
+  protected_settings = jsonencode({
+    commandToExecute = "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${textencodebase64(local.winrm_https_setup, "UTF-16LE")}"
+  })
 }

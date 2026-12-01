@@ -17,3 +17,13 @@ vms = {
   "tf-test-01" = {}
   # "tf-test-02" = { size = "Standard_B2ms" }
 }
+
+# Windows Server 2022 VMs with IIS (Ansible connects over WinRM HTTPS, port 5986).
+# Names are the Windows computer name: 15 characters max. Use {} for no Windows VMs.
+windows_vms = {
+  "tf-win-01" = {}
+}
+windows_admin_username = "azureadmin"
+# windows_admin_password: set through TF_VAR_windows_admin_password, never in this file.
+
+# allow_rdp = true   # also open 3389 from allowed_source_cidr

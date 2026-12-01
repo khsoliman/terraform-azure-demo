@@ -8,7 +8,8 @@
 #   Run workflow       : action = apply (same as a push) or destroy (plans a destroy, then waits for approval)
 #
 # Azure login uses OIDC (no client secret). Required repository settings:
-#   Secrets  : AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, SSH_PUBLIC_KEY, SSH_PRIVATE_KEY
+#   Secrets  : AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, SSH_PUBLIC_KEY, SSH_PRIVATE_KEY,
+#              WINDOWS_ADMIN_PASSWORD, TFPLAN_PASSPHRASE (encrypts the plan artifact)
 #   Variables: TFSTATE_STORAGE_ACCOUNT, TFSTATE_CONTAINER, TFSTATE_KEY,
 #              RESOURCE_GROUP, CREATE_RESOURCE_GROUP, ALLOWED_SOURCE_CIDR,
 #              RESOURCE_PROVIDER_REGISTRATIONS (optional, "none" for restricted labs)
@@ -53,6 +54,7 @@ env:
   TF_VAR_resource_provider_registrations: ${{ vars.RESOURCE_PROVIDER_REGISTRATIONS || 'legacy' }}
   TF_VAR_allowed_source_cidr: ${{ vars.ALLOWED_SOURCE_CIDR }}
   TF_VAR_ssh_public_key: ${{ secrets.SSH_PUBLIC_KEY }}
+  TF_VAR_windows_admin_password: ${{ secrets.WINDOWS_ADMIN_PASSWORD }}
   BACKEND_ARGS: >-
     -backend-config=storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}
     -backend-config=container_name=${{ vars.TFSTATE_CONTAINER }}
@@ -113,11 +115,21 @@ jobs:
             terraform show -no-color tfplan | tail -c 60000
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # A plan file holds sensitive values in clear (for example the Windows admin password) and
+      # artifacts of a public repository can be downloaded by others, so it is encrypted first.
+      - name: Encrypt the plan
+        if: steps.plan.outputs.changes == 'true' && github.event_name != 'pull_request'
+        env:
+          TFPLAN_PASSPHRASE: ${{ secrets.TFPLAN_PASSPHRASE }}
+        run: |
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 -o tfplan.gpg tfplan <<< "$TFPLAN_PASSPHRASE"
+          rm -f tfplan
       - uses: actions/upload-artifact@v7
         if: steps.plan.outputs.changes == 'true' && github.event_name != 'pull_request'
         with:
           name: tfplan
-          path: tfplan
+          path: tfplan.gpg
           retention-days: 1
 
   # Manual approval gate: the "production" environment requires a reviewer before this job starts.
@@ -134,13 +146,19 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: tfplan
+      - name: Decrypt the plan
+        env:
+          TFPLAN_PASSPHRASE: ${{ secrets.TFPLAN_PASSPHRASE }}
+        run: |
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --decrypt -o tfplan tfplan.gpg <<< "$TFPLAN_PASSPHRASE"
       - name: terraform init
         run: terraform init $BACKEND_ARGS
       - name: terraform apply
         run: terraform apply tfplan
 
   # Configure the VM(s) with Ansible. Also runs when there were no infrastructure changes,
-  # so a playbook change alone is rolled out. The runner gets a temporary NSG rule for SSH/HTTP.
+  # so a playbook change alone is rolled out. The runner gets a temporary NSG rule for SSH/HTTP/WinRM.
   configure:
     needs: [plan, apply]
     if: >-
@@ -165,44 +183,51 @@ jobs:
         run: |
           terraform init $BACKEND_ARGS > /dev/null
           hosts=$(terraform output -json vm_primary_ips 2>/dev/null | jq -r 'values | join(",")' || true)
+          win_hosts=$(terraform output -json windows_vm_primary_ips 2>/dev/null | jq -r 'values | join(",")' || true)
           echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+          echo "win_hosts=$win_hosts" >> "$GITHUB_OUTPUT"
+          echo "any=$([ -n "$hosts$win_hosts" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "nsg=$(terraform output -raw nsg_name 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "rg=$(terraform output -raw resource_group_name 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
-          echo "VMs: ${hosts:-none}"
+          echo "Linux VMs: ${hosts:-none}  Windows VMs: ${win_hosts:-none}"
 
       - name: Allow this runner through the NSG (temporary)
         id: nsg
-        if: steps.tf.outputs.hosts != ''
+        if: steps.tf.outputs.any == 'true'
         run: |
           ip=$(curl -fsS https://api.ipify.org)
           az network nsg rule create --resource-group "${{ steps.tf.outputs.rg }}" \
             --nsg-name "${{ steps.tf.outputs.nsg }}" --name gh-runner-temp --priority 300 \
             --direction Inbound --access Allow --protocol Tcp \
-            --source-address-prefixes "$ip/32" --destination-port-ranges 22 80 -o none
+            --source-address-prefixes "$ip/32" --destination-port-ranges 22 80 5986 -o none
           echo "added=true" >> "$GITHUB_OUTPUT"
-          echo "Runner $ip allowed on 22/80"
+          echo "Runner $ip allowed on 22/80/5986"
 
       - name: Install Ansible
-        if: steps.tf.outputs.hosts != ''
+        if: steps.tf.outputs.any == 'true'
         working-directory: ansible
         run: |
           pipx install --include-deps ansible-core
-          ansible-galaxy collection install ansible.posix
+          pipx inject ansible-core pywinrm
+          ansible-galaxy collection install ansible.posix ansible.windows
 
       - name: Run the playbook
-        if: steps.tf.outputs.hosts != ''
+        if: steps.tf.outputs.any == 'true'
         working-directory: ansible
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          WINDOWS_ADMIN_PASSWORD: ${{ secrets.WINDOWS_ADMIN_PASSWORD }}
           ANSIBLE_FORCE_COLOR: "true"
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/demo_key
           chmod 600 ~/.ssh/demo_key
           export SSH_PRIVATE_KEY_FILE=~/.ssh/demo_key
-          ansible-playbook site.yml -e "target_hosts=${{ steps.tf.outputs.hosts }}"
+          ansible-playbook site.yml \
+            -e "target_hosts=${{ steps.tf.outputs.hosts }}" \
+            -e "windows_target_hosts=${{ steps.tf.outputs.win_hosts }}"
           echo "### Web pages" >> "$GITHUB_STEP_SUMMARY"
-          for h in $(echo "${{ steps.tf.outputs.hosts }}" | tr ',' ' '); do
+          for h in $(echo "${{ steps.tf.outputs.hosts }},${{ steps.tf.outputs.win_hosts }}" | tr ',' ' '); do
             echo "- http://$h/ (reachable from ALLOWED_SOURCE_CIDR)" >> "$GITHUB_STEP_SUMMARY"
           done
 

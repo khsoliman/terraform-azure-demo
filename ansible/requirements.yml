@@ -2,3 +2,4 @@
 collections:
   - name: cloud.terraform
   - name: ansible.posix
+  - name: ansible.windows
