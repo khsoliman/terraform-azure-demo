@@ -1,0 +1,209 @@
+# Terraform + Ansible pipeline for the Azure demo (GitHub Actions port of the GitLab pipeline).
+#
+#   validate -> plan -> apply (manual approval: "production" environment) -> configure (Ansible)
+#
+# Triggers:
+#   push to main       : full pipeline; apply waits for approval
+#   pull request       : validate + plan only (nothing is changed)
+#   Run workflow       : action = apply (same as a push) or destroy (plans a destroy, then waits for approval)
+#
+# Azure login uses OIDC (no client secret). Required repository settings:
+#   Secrets  : AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, SSH_PUBLIC_KEY, SSH_PRIVATE_KEY
+#   Variables: TFSTATE_STORAGE_ACCOUNT, TFSTATE_CONTAINER, TFSTATE_KEY,
+#              RESOURCE_GROUP, CREATE_RESOURCE_GROUP, ALLOWED_SOURCE_CIDR
+name: Terraform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "apply = build/update the demo, destroy = remove it"
+        type: choice
+        options: [apply, destroy]
+        default: apply
+
+permissions:
+  id-token: write # OIDC token for Azure
+  contents: read
+
+# One run at a time against the shared state; queued runs wait instead of being cancelled.
+concurrency:
+  group: terraform-state
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+  # azurerm provider + backend: OIDC login (the GitHub token endpoint is detected automatically)
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  # Terraform inputs
+  TF_VAR_create_resource_group: ${{ vars.CREATE_RESOURCE_GROUP }}
+  TF_VAR_resource_group_name: ${{ vars.RESOURCE_GROUP }}
+  TF_VAR_allowed_source_cidr: ${{ vars.ALLOWED_SOURCE_CIDR }}
+  TF_VAR_ssh_public_key: ${{ secrets.SSH_PUBLIC_KEY }}
+  BACKEND_ARGS: >-
+    -backend-config=storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+    -backend-config=container_name=${{ vars.TFSTATE_CONTAINER }}
+    -backend-config=key=${{ vars.TFSTATE_KEY }}
+    -backend-config=use_azuread_auth=true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+      - name: terraform validate
+        run: |
+          terraform init -backend=false
+          terraform validate
+      - name: Ansible syntax check
+        working-directory: ansible
+        run: |
+          pipx install --include-deps ansible-core
+          ansible-galaxy collection install -r requirements.yml
+          for p in site.yml provision.yml destroy.yml; do
+            ansible-playbook --syntax-check -i localhost, -e target_hosts=127.0.0.1 "$p"
+          done
+
+  plan:
+    needs: validate
+    # Fork pull requests get no OIDC token or secrets, so they stop after validate.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - name: terraform init
+        run: terraform init $BACKEND_ARGS
+      - name: terraform plan
+        id: plan
+        env:
+          DESTROY_FLAG: ${{ inputs.action == 'destroy' && '-destroy' || '' }}
+        run: |
+          set +e
+          terraform plan $DESTROY_FLAG -out=tfplan -detailed-exitcode
+          rc=$?
+          set -e
+          [ "$rc" -eq 1 ] && exit 1
+          echo "changes=$([ "$rc" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Terraform plan ${DESTROY_FLAG:+(destroy)}"
+            echo '```'
+            terraform show -no-color tfplan | tail -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: steps.plan.outputs.changes == 'true' && github.event_name != 'pull_request'
+        with:
+          name: tfplan
+          path: tfplan
+          retention-days: 1
+
+  # Manual approval gate: the "production" environment requires a reviewer before this job starts.
+  apply:
+    needs: plan
+    if: needs.plan.outputs.changes == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tfplan
+      - name: terraform init
+        run: terraform init $BACKEND_ARGS
+      - name: terraform apply
+        run: terraform apply tfplan
+
+  # Configure the VM(s) with Ansible. Also runs when there were no infrastructure changes,
+  # so a playbook change alone is rolled out. The runner gets a temporary NSG rule for SSH/HTTP.
+  configure:
+    needs: [plan, apply]
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.apply.result == 'success' || needs.apply.result == 'skipped') &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      inputs.action != 'destroy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read VM addresses from Terraform state
+        id: tf
+        run: |
+          terraform init $BACKEND_ARGS > /dev/null
+          hosts=$(terraform output -json vm_primary_ips 2>/dev/null | jq -r 'values | join(",")' || true)
+          echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+          echo "nsg=$(terraform output -raw nsg_name 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "rg=$(terraform output -raw resource_group_name 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "VMs: ${hosts:-none}"
+
+      - name: Allow this runner through the NSG (temporary)
+        id: nsg
+        if: steps.tf.outputs.hosts != ''
+        run: |
+          ip=$(curl -fsS https://api.ipify.org)
+          az network nsg rule create --resource-group "${{ steps.tf.outputs.rg }}" \
+            --nsg-name "${{ steps.tf.outputs.nsg }}" --name gh-runner-temp --priority 300 \
+            --direction Inbound --access Allow --protocol Tcp \
+            --source-address-prefixes "$ip/32" --destination-port-ranges 22 80 -o none
+          echo "added=true" >> "$GITHUB_OUTPUT"
+          echo "Runner $ip allowed on 22/80"
+
+      - name: Install Ansible
+        if: steps.tf.outputs.hosts != ''
+        working-directory: ansible
+        run: |
+          pipx install --include-deps ansible-core
+          ansible-galaxy collection install ansible.posix
+
+      - name: Run the playbook
+        if: steps.tf.outputs.hosts != ''
+        working-directory: ansible
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          ANSIBLE_FORCE_COLOR: "true"
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/demo_key
+          chmod 600 ~/.ssh/demo_key
+          export SSH_PRIVATE_KEY_FILE=~/.ssh/demo_key
+          ansible-playbook site.yml -e "target_hosts=${{ steps.tf.outputs.hosts }}"
+          echo "### Web pages" >> "$GITHUB_STEP_SUMMARY"
+          for h in $(echo "${{ steps.tf.outputs.hosts }}" | tr ',' ' '); do
+            echo "- http://$h/ (reachable from ALLOWED_SOURCE_CIDR)" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Remove the temporary NSG rule
+        if: always() && steps.nsg.outputs.added == 'true'
+        run: |
+          az network nsg rule delete --resource-group "${{ steps.tf.outputs.rg }}" \
+            --nsg-name "${{ steps.tf.outputs.nsg }}" --name gh-runner-temp
+          rm -f ~/.ssh/demo_key

@@ -3,6 +3,11 @@ output "resource_group_name" {
   value       = local.rg_name
 }
 
+output "nsg_name" {
+  description = "NSG on the VM subnet. The pipeline adds a temporary rule here for the runner's IP."
+  value       = azurerm_network_security_group.vms.name
+}
+
 output "vm_ids" {
   description = "Azure resource IDs of the VMs."
   value       = { for name, vm in azurerm_linux_virtual_machine.vm : name => vm.id }

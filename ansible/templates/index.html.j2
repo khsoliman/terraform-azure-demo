@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>{{ page_title }}</title></head>
+<body style="font-family: sans-serif; margin: 3rem;">
+  <h1>{{ page_title }}</h1>
+  <p>Host: <strong>{{ inventory_hostname }}</strong> ({{ ansible_default_ipv4.address | default(ansible_host) }})</p>
+  <p>OS: {{ ansible_distribution }} {{ ansible_distribution_version }}</p>
+  <p>Web server: {{ web_package }}</p>
+  <p>Provisioned on Azure by Terraform from a GitHub Actions pipeline, then configured by Ansible.</p>
+</body>
+</html>

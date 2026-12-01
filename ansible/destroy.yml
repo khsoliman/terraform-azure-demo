@@ -1,0 +1,24 @@
+---
+# Tear the demo VM(s) down. Uses the same prerequisites as provision.yml.
+#   ansible-playbook destroy.yml
+# With create_resource_group = false the lab's resource group is kept; only the demo resources are removed.
+- name: Destroy the Terraform-managed resources
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    tf_project_path: "{{ playbook_dir }}/.."
+
+  environment:
+    TF_IN_AUTOMATION: "true"
+    TF_INPUT: "0"
+
+  tasks:
+    - name: Destroy
+      cloud.terraform.terraform:
+        project_path: "{{ tf_project_path }}"
+        state: absent
+        force_init: true
+        backend_config_files:
+          - "{{ tf_project_path }}/backend.hcl"

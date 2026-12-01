@@ -1,0 +1,101 @@
+---
+# Usage (no inventory file needed; the target is added in memory):
+#   export VM_USER=azureuser                                  # default
+#   export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519  # key matching TF_VAR_ssh_public_key
+#   ansible-playbook site.yml -e target_hosts=20.1.2.3
+# Several hosts: -e target_hosts=20.1.2.3,20.1.2.4
+# Azure Linux VMs use SSH keys only (password login is disabled by Terraform).
+
+- name: Build an in-memory inventory from the new VM address
+  hosts: localhost
+  gather_facts: false
+  connection: local
+
+  tasks:
+    - name: Fail early if no target was given
+      ansible.builtin.assert:
+        that: target_hosts is defined and target_hosts | length > 0
+        fail_msg: "Pass the VM address with -e target_hosts=<ip>[,<ip>...]"
+
+    - name: Wait for SSH on each new VM
+      ansible.builtin.wait_for:
+        host: "{{ item }}"
+        port: 22
+        timeout: 300
+      loop: "{{ target_hosts.split(',') | map('trim') | list }}"
+
+    - name: Add each new VM to the in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: web
+        ansible_user: "{{ lookup('env', 'VM_USER') | default('azureuser', true) }}"
+        ansible_ssh_private_key_file: "{{ lookup('env', 'SSH_PRIVATE_KEY_FILE') | default(omit, true) }}"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+      loop: "{{ target_hosts.split(',') | map('trim') | list }}"
+
+- name: Install and configure a web server
+  hosts: web
+  become: true
+
+  vars:
+    web_package: "{{ 'apache2' if ansible_os_family == 'Debian' else 'httpd' }}"
+    web_service: "{{ 'apache2' if ansible_os_family == 'Debian' else 'httpd' }}"
+    web_root: /var/www/html
+    page_title: "Built by Terraform, configured by Ansible"
+
+  tasks:
+    - name: Install the web server package
+      ansible.builtin.package:
+        name: "{{ web_package }}"
+        state: present
+        update_cache: "{{ ansible_os_family == 'Debian' }}"
+      register: pkg
+      # a fresh cloud-init VM can hold the package lock for a short time
+      retries: 6
+      delay: 10
+      until: pkg is succeeded
+
+    - name: Deploy the home page
+      ansible.builtin.template:
+        src: index.html.j2
+        dest: "{{ web_root }}/index.html"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart web server
+
+    - name: Enable and start the web server
+      ansible.builtin.service:
+        name: "{{ web_service }}"
+        state: started
+        enabled: true
+
+    - name: Open port 80 in firewalld (RHEL family only)
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+      when: ansible_os_family == 'RedHat'
+
+    - name: Check the page responds (from the machine running Ansible)
+      ansible.builtin.uri:
+        url: "http://{{ inventory_hostname }}/"
+        return_content: true
+      delegate_to: localhost
+      become: false
+      register: page
+      retries: 5
+      delay: 5
+      until: page.status == 200
+      changed_when: false
+
+    - name: Show the URL to open in a browser
+      ansible.builtin.debug:
+        msg: "Open http://{{ inventory_hostname }}/ in your browser"
+
+  handlers:
+    - name: Restart web server
+      ansible.builtin.service:
+        name: "{{ web_service }}"
+        state: restarted
