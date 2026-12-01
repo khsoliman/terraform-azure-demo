@@ -278,7 +278,7 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 | `ssh_public_key` | required | Password login is disabled |
 | `image` | Canonical `ubuntu-24_04-lts` `server` `latest` | |
 | `vms` | `{ "tf-test-01" = {} }` | Linux VMs. Per VM: `size` (`Standard_B2s`), `os_disk_type` (`Standard_LRS`) |
-| `windows_vms` | `{ "tf-win-01" = {} }` | Windows VMs, names max 15 characters, `{}` for none. Per VM: `size` (`Standard_B2ms`), `os_disk_type` |
+| `windows_vms` | `{ "tf-win-01" = {} }` | Windows VMs, names max 15 characters, `{}` for none. Per VM: `size` (`Standard_D2s_v3`), `os_disk_type` |
 | `windows_admin_username` | `azureadmin` | Reserved names (administrator, admin, root, ...) are rejected by Azure |
 | `windows_admin_password` | none | Required when `windows_vms` is not empty; sensitive |
 | `windows_image` | `MicrosoftWindowsServer` `WindowsServer` `2022-datacenter-azure-edition` `latest` | |
@@ -297,6 +297,7 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 | Demo page does not open in your browser | Your IP is not `ALLOWED_SOURCE_CIDR` | Update the variable, then re-run so Terraform updates the NSG |
 | Ansible `wait_for` times out on port 5986 | WinRM setup extension failed or still running | Azure portal > VM > Extensions > `winrm-https-setup` status; the script runs once, so change it (or recreate the VM) to rerun |
 | WinRM `ntlm: ... 401` / `credentials were rejected` | Wrong user or password | `WINDOWS_ADMIN_PASSWORD` must match the password the VM was created with; changing the secret later does not change the VM |
+| `RequestDisallowedByPolicy: This virtual machine SKU is not allowed` | Lab Azure Policy limits VM sizes | Use a size from the error's allowed list. KodeKloud (2026-12): `Standard_D2s_v3`, `Standard_B2s`, `Standard_B1s`, `Standard_DS1_v2`, `Standard_B2ts_v2`, `Standard_B2ls_v2` |
 | Image not found | Marketplace offer changed | `az vm image list --publisher Canonical --offer ubuntu-24_04-lts --all -o table` and override `image` |
 
 ## Security notes

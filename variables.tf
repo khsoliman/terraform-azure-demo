@@ -88,7 +88,7 @@ variable "vms" {
 variable "windows_vms" {
   description = "Windows VMs to create. Key = VM name (also the Windows computer name, max 15 characters). Empty map = no Windows VMs."
   type = map(object({
-    size         = optional(string, "Standard_B2ms")
+    size         = optional(string, "Standard_D2s_v3") # 2 vCPU, 8 GB; allowed by the KodeKloud lab policy
     os_disk_type = optional(string, "Standard_LRS")
   }))
   default = {

@@ -15,7 +15,7 @@ ssh_public_key = "ssh-ed25519 AAAA... you@laptop"
 
 vms = {
   "tf-test-01" = {}
-  # "tf-test-02" = { size = "Standard_B2ms" }
+  # "tf-test-02" = { size = "Standard_B2s" }
 }
 
 # Windows Server 2022 VMs with IIS (Ansible connects over WinRM HTTPS, port 5986).
