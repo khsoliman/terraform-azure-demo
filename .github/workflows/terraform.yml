@@ -15,10 +15,13 @@
 name: Terraform
 
 on:
+  # Documentation-only changes do not start the pipeline (a push touching any other file still does).
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   pull_request:
     branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
     inputs:
       action:

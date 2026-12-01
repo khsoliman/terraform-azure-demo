@@ -111,6 +111,7 @@ References: Microsoft Learn, "Use GitHub Actions to connect to Azure" and "Workl
 |---|---|
 | Push to `main` | Full pipeline, apply waits for approval |
 | Pull request | validate + plan only |
+| Push or PR that only changes `*.md` files | Nothing runs (`paths-ignore`) |
 | Actions > Terraform > Run workflow, `action=apply` | Same as a push |
 | Actions > Terraform > Run workflow, `action=destroy` | Plans a destroy, waits for approval, destroys |
 
