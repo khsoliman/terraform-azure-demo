@@ -6,7 +6,10 @@
 # Prerequisites: those of provision.yml, plus for site.yml:
 #   export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519   # Linux VMs
 #   export WINDOWS_ADMIN_PASSWORD='...'                         # Windows VMs (or TF_VAR_windows_admin_password)
-#   pip install pywinrm   (or: pipx inject ansible-core pywinrm)
+#   pywinrm in Ansible's own Python (plain `pip install` fails on Debian/Ubuntu, PEP 668):
+#     apt-installed Ansible:  sudo apt install python3-winrm
+#     pipx-installed Ansible: pipx inject ansible pywinrm   (or ansible-core, whichever was installed)
+#     Ansible in a venv:      <venv>/bin/pip install pywinrm
 #   The machine's public IP must be in allowed_source_cidr (ports 22, 80, 5986).
 #
 # Run:  ansible-playbook deploy.yml

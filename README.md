@@ -238,7 +238,7 @@ The playbooks in `ansible/` do the same as the pipeline without GitHub, for exam
 ```bash
 cd ansible
 ansible-galaxy collection install -r requirements.yml
-pip install pywinrm
+sudo apt install python3-winrm   # if Ansible came from apt; see the pywinrm note below
 export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519
 export TF_VAR_windows_admin_password='...'
 ansible-playbook deploy.yml
@@ -246,7 +246,15 @@ ansible-playbook deploy.yml
 
 The gate shows the plan and waits for Enter; Ctrl+C then A aborts (nothing applied, `site.yml` does not run). `-e auto_approve=true` skips it, for example in AAP where a workflow approval node takes its place. The plan file is deleted after the apply because it holds the Windows password in clear.
 
-For Windows hosts, Ansible needs `pywinrm` (`pipx inject ansible-core pywinrm`) and `WINDOWS_ADMIN_PASSWORD` (or `TF_VAR_windows_admin_password`) in the environment. The Ansible docs warn that WinRM from macOS often fails; set `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=yes` or run from Linux/Cloud Shell.
+For Windows hosts, Ansible needs `pywinrm` installed in the Python that Ansible itself runs on (`ansible --version` shows it). On Debian/Ubuntu a plain `pip install pywinrm` fails with `externally-managed-environment` (PEP 668); use:
+
+| Ansible installed with | Install pywinrm with |
+|---|---|
+| apt | `sudo apt install python3-winrm` |
+| pipx | `pipx inject ansible pywinrm` (or `ansible-core`, whichever package was installed) |
+| a virtual environment | `<venv>/bin/pip install pywinrm` |
+
+Do not use `--break-system-packages`. Ansible also needs `WINDOWS_ADMIN_PASSWORD` (or `TF_VAR_windows_admin_password`) in the environment. The Ansible docs warn that WinRM from macOS often fails; set `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=yes` or run from Linux/Cloud Shell.
 
 Your user needs data access to the state container (Storage Blob Data Contributor or equivalent). Your public IP must be in `allowed_source_cidr` for Ansible to reach the VMs.
 
