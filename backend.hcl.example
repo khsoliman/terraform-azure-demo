@@ -1,0 +1,13 @@
+# Copy to backend.hcl (git-ignored) and run: terraform init -backend-config=backend.hcl
+# The storage account and container are created once, outside this configuration (bootstrap step).
+# Auth uses Entra ID (no storage access key). Your identity needs "Storage Blob Data Contributor" on the container.
+
+storage_account_name = "sttfstatedemo12345"
+container_name       = "tfstate"
+key                  = "azure-demo.tfstate"
+use_azuread_auth     = true
+
+# GitHub Actions sets these through ARM_USE_OIDC, ARM_CLIENT_ID and ARM_TENANT_ID instead:
+# use_oidc  = true
+# client_id = "<app registration client id>"
+# tenant_id = "<tenant id>"

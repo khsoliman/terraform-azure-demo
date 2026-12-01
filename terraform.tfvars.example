@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (git-ignored) or pass as TF_VAR_* environment variables.
+
+location            = "eastus"
+resource_group_name = "rg-tf-azure-demo"
+
+# Your public IP, for example from: curl -s https://ifconfig.me
+allowed_source_cidr = "203.0.113.10/32"
+
+ssh_public_key = "ssh-ed25519 AAAA... you@laptop"
+
+vms = {
+  "tf-test-01" = {}
+  # "tf-test-02" = { size = "Standard_B2ms" }
+}
