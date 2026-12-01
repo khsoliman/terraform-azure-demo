@@ -1,19 +1,18 @@
 ---
-# One command: Terraform builds the VM(s), then Ansible configures them.
-# This is the CLI stand-in for the GitHub Actions pipeline (plan -> approval -> apply -> configure).
+# Terraform only: plan -> approval -> apply, then expose the VM addresses as facts.
+# Run it on its own to build or update the infrastructure, or through deploy.yml to build and configure in one go.
 #
 # Prerequisites (nothing secret is stored in files):
 #   az login
 #   export ARM_SUBSCRIPTION_ID=<subscription id>
 #   cp ../backend.hcl.example ../backend.hcl            # fill in from the bootstrap output
 #   cp ../terraform.tfvars.example ../terraform.tfvars  # fill in; your IP must be in allowed_source_cidr
-#   export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519
-#   export TF_VAR_windows_admin_password='...'           # also used by Ansible for WinRM
-#   pipx inject ansible-core pywinrm                      # or: pip install pywinrm
+#   export TF_VAR_windows_admin_password='...'
 #   ansible-galaxy collection install -r requirements.yml
 #
 # Run:  ansible-playbook provision.yml
-# Skip the approval prompt:  ansible-playbook provision.yml -e auto_approve=true
+# Skip the approval prompt (for example in AAP, where a workflow approval node replaces it):
+#   ansible-playbook provision.yml -e auto_approve=true
 
 - name: Provision the VM(s) with Terraform
   hosts: localhost
@@ -23,48 +22,54 @@
   vars:
     auto_approve: false
     tf_project_path: "{{ playbook_dir }}/.."
-    plan_file: /tmp/azure-demo.tfplan
+    # The plan file holds sensitive values in clear (Windows password); it is deleted after use.
+    plan_file: "{{ lookup('env', 'TMPDIR') | default('/tmp', true) }}/azure-demo.tfplan"
 
   environment:
     TF_IN_AUTOMATION: "true"
     TF_INPUT: "0"
 
   tasks:
-    - name: Plan the changes (check mode, nothing is created)
-      cloud.terraform.terraform:
-        project_path: "{{ tf_project_path }}"
-        state: present
-        plan_file: "{{ plan_file }}"
-        force_init: true
-        backend_config_files:
-          - "{{ tf_project_path }}/backend.hcl"
-      check_mode: true
-      register: tf_plan
+    - name: Plan, approve, apply
+      block:
+        - name: Plan the changes (check mode, nothing is created)
+          cloud.terraform.terraform:
+            project_path: "{{ tf_project_path }}"
+            state: present
+            plan_file: "{{ plan_file }}"
+            force_init: true
+            backend_config_files:
+              - "{{ tf_project_path }}/backend.hcl"
+          check_mode: true
+          register: tf_plan
 
-    - name: Show the plan
-      ansible.builtin.debug:
-        msg: "{{ tf_plan.stdout_lines | default(['(no plan output)']) }}"
+        - name: Show the plan
+          ansible.builtin.debug:
+            msg: "{{ tf_plan.stdout_lines | default(['(no plan output)']) }}"
 
-    - name: Wait for approval
-      ansible.builtin.pause:
-        prompt: "Review the plan above. Press Enter to apply it, or Ctrl+C then A to abort"
-      when: not (auto_approve | bool)
+        - name: Approval gate
+          ansible.builtin.pause:
+            prompt: "Review the plan above. Press Enter to apply it, or Ctrl+C then A to abort"
+          when: not (auto_approve | bool)
 
-    - name: Apply the saved plan
-      cloud.terraform.terraform:
-        project_path: "{{ tf_project_path }}"
-        state: present
-        plan_file: "{{ plan_file }}"
-      register: tf_apply
+        - name: Apply the saved plan
+          cloud.terraform.terraform:
+            project_path: "{{ tf_project_path }}"
+            state: present
+            plan_file: "{{ plan_file }}"
+          register: tf_apply
 
-    - name: Collect the new VM addresses from the Terraform outputs
+      always:
+        - name: Delete the plan file
+          ansible.builtin.file:
+            path: "{{ plan_file }}"
+            state: absent
+
+    - name: Collect the VM addresses from the Terraform outputs (read by site.yml)
       ansible.builtin.set_fact:
         target_hosts: "{{ tf_apply.outputs.vm_primary_ips.value.values() | list | join(',') }}"
         windows_target_hosts: "{{ tf_apply.outputs.windows_vm_primary_ips.value.values() | list | join(',') }}"
 
-    - name: Show what will be configured
+    - name: Show the VM addresses
       ansible.builtin.debug:
         msg: "Linux: {{ tf_apply.outputs.vm_primary_ips.value }}  Windows: {{ tf_apply.outputs.windows_vm_primary_ips.value }}"
-
-# Hand over to the configuration playbook; it reads target_hosts and builds the in-memory inventory.
-- import_playbook: site.yml

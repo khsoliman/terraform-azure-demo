@@ -22,7 +22,7 @@ It is the Azure/GitHub port of `terraform-proxmox-demo` (Proxmox/GitLab). It run
 
 ```mermaid
 flowchart LR
-  dev[Push to main] --> gha
+  dev[Run workflow<br/>manual] --> gha
 
   subgraph GitHub
     gha[GitHub Actions<br/>validate, plan, apply, configure]
@@ -75,7 +75,9 @@ What Terraform creates with the defaults (11 resources): VNet, subnet, NSG, NSG-
 | `backend.hcl.example` | Template for the state backend settings |
 | `bootstrap/bootstrap.sh` | One-time Azure setup: state storage, OIDC federated credentials, role assignments |
 | `ansible/site.yml` | Configures the VMs: Apache on Linux (`target_hosts`, SSH), IIS on Windows (`windows_target_hosts`, WinRM HTTPS); in-memory inventory |
-| `ansible/provision.yml`, `ansible/destroy.yml` | Local CLI equivalent of the pipeline (Terraform via `cloud.terraform`) |
+| `ansible/deploy.yml` | Ansible equivalent of the pipeline: imports `provision.yml` then `site.yml` |
+| `ansible/provision.yml` | Terraform only via `cloud.terraform`: plan, approval gate, apply; leaves the VM IPs as facts |
+| `ansible/destroy.yml` | `terraform destroy` via `cloud.terraform` (no approval prompt) |
 | `.github/workflows/terraform.yml` | Main pipeline |
 | `.github/workflows/azure-access-check.yml` | Manual smoke test of the Azure login and permissions |
 
@@ -87,8 +89,8 @@ No client secret is stored. The pipeline uses OpenID Connect (Microsoft: workloa
 
    | Credential | Subject | Used by |
    |---|---|---|
-   | `github-main` | `<prefix>:ref:refs/heads/main` | validate/plan/configure on `main` |
-   | `github-pullrequest` | `<prefix>:pull_request` | plan on pull requests |
+   | `github-main` | `<prefix>:ref:refs/heads/main` | plan/configure when run from `main` |
+   | `github-pullrequest` | `<prefix>:pull_request` | not used since the pipeline became manual-only; harmless to keep |
    | `github-env-production` | `<prefix>:environment:production` | apply (after approval) |
 
 2. At run time the job requests a signed token from GitHub (`permissions: id-token: write`), exchanges it with Entra ID for a short-lived Azure access token, and Terraform/`az` use that token.
@@ -107,18 +109,17 @@ References: Microsoft Learn, "Use GitHub Actions to connect to Azure" and "Workl
 
 | Job | Runs on | What it does |
 |---|---|---|
-| `validate` | every push / PR | `terraform fmt -check`, `terraform validate`, Ansible syntax check. No Azure access |
-| `plan` | push to `main`, same-repo PRs, Run workflow | `terraform plan -detailed-exitcode`; plan shown in the run summary; plan file encrypted (AES-256, `TFPLAN_PASSPHRASE`) and uploaded (1 day) |
+| `validate` | every run | `terraform fmt -check`, `terraform validate`, Ansible syntax check. No Azure access |
+| `plan` | every run | `terraform plan -detailed-exitcode`; plan shown in the run summary; plan file encrypted (AES-256, `TFPLAN_PASSPHRASE`) and uploaded (1 day) |
 | `apply` | `main` only, when the plan has changes | Waits for approval (`production` environment), decrypts and applies the saved plan |
 | `configure` | `main` only, after apply (or when there were no infra changes) | Reads Linux and Windows IPs from state, adds a temporary NSG rule for the runner IP (22/80/5986), installs Ansible with `pywinrm`, runs `ansible/site.yml`, removes the rule |
 
-| Trigger | Result |
+The pipeline only starts manually (Actions > Terraform > Run workflow, branch `main`). Pushes and pull requests do not start it.
+
+| Run workflow input | Result |
 |---|---|
-| Push to `main` | Full pipeline, apply waits for approval |
-| Pull request | validate + plan only |
-| Push or PR that only changes `*.md` files | Nothing runs (`paths-ignore`) |
-| Actions > Terraform > Run workflow, `action=apply` | Same as a push |
-| Actions > Terraform > Run workflow, `action=destroy` | Plans a destroy, waits for approval, destroys |
+| `action=apply` | validate, plan, apply (waits for approval), configure |
+| `action=destroy` | validate, plan a destroy, apply it (waits for approval) |
 
 Only one run touches the state at a time (`concurrency: terraform-state`); a later run queues while an apply waits for approval.
 
@@ -131,7 +132,7 @@ Only one run touches the state at a time (`concurrency: terraform-state`); a lat
 | 3 | Generate a demo SSH key pair, a Windows admin password and a plan passphrase | Local |
 | 4 | Set secrets and variables (see [Configuration reference](#configuration-reference)) | GitHub repo settings or `gh` |
 | 5 | Run **Azure access check** | GitHub Actions |
-| 6 | Push to `main` or Run workflow `action=apply`, then approve | GitHub Actions |
+| 6 | Run workflow `action=apply`, then approve | GitHub Actions |
 
 **Own subscription** (Owner, or Contributor + User Access Administrator, plus rights to create app registrations):
 
@@ -223,11 +224,27 @@ terraform init -backend-config=backend.hcl
 terraform plan
 ```
 
-Or the full flow with an approval prompt:
+### Everything from Ansible
+
+The playbooks in `ansible/` do the same as the pipeline without GitHub, for example from a Linux machine with Ansible or from Ansible Automation Platform. They use the same Terraform state as the pipeline.
+
+| Playbook | Does | Approval gate |
+|---|---|---|
+| `deploy.yml` | `provision.yml` then `site.yml`: build and configure in one go | Yes (from `provision.yml`) |
+| `provision.yml` | Terraform plan, apply, VM IPs as facts | Yes |
+| `site.yml` | Configure existing VMs (`-e target_hosts=... -e windows_target_hosts=...`) | No |
+| `destroy.yml` | Terraform destroy | No |
 
 ```bash
-cd ansible && SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519 ansible-playbook provision.yml
+cd ansible
+ansible-galaxy collection install -r requirements.yml
+pip install pywinrm
+export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519
+export TF_VAR_windows_admin_password='...'
+ansible-playbook deploy.yml
 ```
+
+The gate shows the plan and waits for Enter; Ctrl+C then A aborts (nothing applied, `site.yml` does not run). `-e auto_approve=true` skips it, for example in AAP where a workflow approval node takes its place. The plan file is deleted after the apply because it holds the Windows password in clear.
 
 For Windows hosts, Ansible needs `pywinrm` (`pipx inject ansible-core pywinrm`) and `WINDOWS_ADMIN_PASSWORD` (or `TF_VAR_windows_admin_password`) in the environment. The Ansible docs warn that WinRM from macOS often fails; set `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=yes` or run from Linux/Cloud Shell.
 
@@ -302,9 +319,9 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 
 ## Security notes
 
-- No long-lived Azure credential exists: OIDC tokens are short-lived and bound to this repository, branch `main`, pull requests, or the `production` environment.
+- No long-lived Azure credential exists: OIDC tokens are short-lived and bound to this repository, branch `main`, or the `production` environment.
 - Apply and destroy require approval through the `production` environment, which only accepts deployments from `main`.
-- Fork pull requests stop after `validate` (GitHub gives them no OIDC token or secrets).
+- The pipeline runs only when someone with write access starts it; pushes, pull requests and forks cannot start it.
 - State storage: Entra ID auth, shared keys disabled (by default), public blob access disabled, TLS 1.2, blob versioning on.
 - NSG allows 22/80/5986 (and 3389 only with `allow_rdp`) from `ALLOWED_SOURCE_CIDR`; the runner's IP is allowed only for the duration of the `configure` job.
 - WinRM uses HTTPS with a self-signed certificate and Ansible skips certificate validation: acceptable for a demo, not for production (use a CA-issued certificate or Key Vault).

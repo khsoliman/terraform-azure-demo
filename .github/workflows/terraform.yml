@@ -2,10 +2,9 @@
 #
 #   validate -> plan -> apply (manual approval: "production" environment) -> configure (Ansible)
 #
-# Triggers:
-#   push to main       : full pipeline; apply waits for approval
-#   pull request       : validate + plan only (nothing is changed)
-#   Run workflow       : action = apply (same as a push) or destroy (plans a destroy, then waits for approval)
+# Trigger: manual only (Actions > Terraform > Run workflow). Pushes and pull requests do not start it.
+#   action = apply   : validate, plan, apply (waits for approval), configure
+#   action = destroy : validate, plan a destroy, apply it (waits for approval)
 #
 # Azure login uses OIDC (no client secret). Required repository settings:
 #   Secrets  : AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, SSH_PUBLIC_KEY, SSH_PRIVATE_KEY,
@@ -16,13 +15,6 @@
 name: Terraform
 
 on:
-  # Documentation-only changes do not start the pipeline (a push touching any other file still does).
-  push:
-    branches: [main]
-    paths-ignore: ["**.md"]
-  pull_request:
-    branches: [main]
-    paths-ignore: ["**.md"]
   workflow_dispatch:
     inputs:
       action:
@@ -80,14 +72,12 @@ jobs:
         run: |
           pipx install --include-deps ansible-core
           ansible-galaxy collection install -r requirements.yml
-          for p in site.yml provision.yml destroy.yml; do
+          for p in site.yml provision.yml deploy.yml destroy.yml; do
             ansible-playbook --syntax-check -i localhost, -e target_hosts=127.0.0.1 "$p"
           done
 
   plan:
     needs: validate
-    # Fork pull requests get no OIDC token or secrets, so they stop after validate.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
       changes: ${{ steps.plan.outputs.changes }}
@@ -118,7 +108,7 @@ jobs:
       # A plan file holds sensitive values in clear (for example the Windows admin password) and
       # artifacts of a public repository can be downloaded by others, so it is encrypted first.
       - name: Encrypt the plan
-        if: steps.plan.outputs.changes == 'true' && github.event_name != 'pull_request'
+        if: steps.plan.outputs.changes == 'true'
         env:
           TFPLAN_PASSPHRASE: ${{ secrets.TFPLAN_PASSPHRASE }}
         run: |
@@ -126,7 +116,7 @@ jobs:
             --symmetric --cipher-algo AES256 -o tfplan.gpg tfplan <<< "$TFPLAN_PASSPHRASE"
           rm -f tfplan
       - uses: actions/upload-artifact@v7
-        if: steps.plan.outputs.changes == 'true' && github.event_name != 'pull_request'
+        if: steps.plan.outputs.changes == 'true'
         with:
           name: tfplan
           path: tfplan.gpg
@@ -135,7 +125,7 @@ jobs:
   # Manual approval gate: the "production" environment requires a reviewer before this job starts.
   apply:
     needs: plan
-    if: needs.plan.outputs.changes == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: needs.plan.outputs.changes == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -164,7 +154,7 @@ jobs:
     if: >-
       always() && needs.plan.result == 'success' &&
       (needs.apply.result == 'success' || needs.apply.result == 'skipped') &&
-      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
       inputs.action != 'destroy'
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,21 @@
+---
+# Build and configure in one go: provision.yml (Terraform plan -> approval gate -> apply),
+# then site.yml (Apache on Linux over SSH, IIS on Windows over WinRM HTTPS).
+# This is the Ansible equivalent of the GitHub Actions pipeline (plan -> approval -> apply -> configure).
+#
+# Prerequisites: those of provision.yml, plus for site.yml:
+#   export SSH_PRIVATE_KEY_FILE=~/.ssh/tf_azure_demo_ed25519   # Linux VMs
+#   export WINDOWS_ADMIN_PASSWORD='...'                         # Windows VMs (or TF_VAR_windows_admin_password)
+#   pip install pywinrm   (or: pipx inject ansible-core pywinrm)
+#   The machine's public IP must be in allowed_source_cidr (ports 22, 80, 5986).
+#
+# Run:  ansible-playbook deploy.yml
+# Skip the approval gate:  ansible-playbook deploy.yml -e auto_approve=true
+# Abort at the gate (Ctrl+C then A): nothing is applied and site.yml does not run.
+
+# 1. Terraform: plan, approval gate, apply
+- ansible.builtin.import_playbook: provision.yml
+
+# 2. Configure the VMs. provision.yml leaves target_hosts and windows_target_hosts as facts on
+#    localhost; site.yml's first play (on localhost) reads them and builds the in-memory inventory.
+- ansible.builtin.import_playbook: site.yml
