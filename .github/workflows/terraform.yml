@@ -10,7 +10,8 @@
 # Azure login uses OIDC (no client secret). Required repository settings:
 #   Secrets  : AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, SSH_PUBLIC_KEY, SSH_PRIVATE_KEY
 #   Variables: TFSTATE_STORAGE_ACCOUNT, TFSTATE_CONTAINER, TFSTATE_KEY,
-#              RESOURCE_GROUP, CREATE_RESOURCE_GROUP, ALLOWED_SOURCE_CIDR
+#              RESOURCE_GROUP, CREATE_RESOURCE_GROUP, ALLOWED_SOURCE_CIDR,
+#              RESOURCE_PROVIDER_REGISTRATIONS (optional, "none" for restricted labs)
 name: Terraform
 
 on:
@@ -46,6 +47,7 @@ env:
   # Terraform inputs
   TF_VAR_create_resource_group: ${{ vars.CREATE_RESOURCE_GROUP }}
   TF_VAR_resource_group_name: ${{ vars.RESOURCE_GROUP }}
+  TF_VAR_resource_provider_registrations: ${{ vars.RESOURCE_PROVIDER_REGISTRATIONS || 'legacy' }}
   TF_VAR_allowed_source_cidr: ${{ vars.ALLOWED_SOURCE_CIDR }}
   TF_VAR_ssh_public_key: ${{ secrets.SSH_PUBLIC_KEY }}
   BACKEND_ARGS: >-

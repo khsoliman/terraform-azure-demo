@@ -4,6 +4,12 @@ variable "location" {
   default     = "eastus"
 }
 
+variable "resource_provider_registrations" {
+  description = "Which Azure resource providers the azurerm provider registers automatically: legacy (provider default), core, extended, all, or none (restricted lab subscriptions)."
+  type        = string
+  default     = "legacy"
+}
+
 variable "create_resource_group" {
   description = "true: Terraform creates resource_group_name. false: use an existing group (for example a restricted lab subscription)."
   type        = bool

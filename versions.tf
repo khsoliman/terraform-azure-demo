@@ -23,4 +23,7 @@ terraform {
 # azurerm 4.x requires a subscription ID: either subscription_id here or ARM_SUBSCRIPTION_ID.
 provider "azurerm" {
   features {}
+
+  # Restricted subscriptions (labs) cannot register resource providers; use "none" there.
+  resource_provider_registrations = var.resource_provider_registrations
 }
