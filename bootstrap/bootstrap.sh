@@ -18,8 +18,10 @@
 set -euo pipefail
 
 # ---------- Settings (override with environment variables) ----------
-GITHUB_REPO="${GITHUB_REPO:-khsoliman/terraform-azure-demo}"
 GITHUB_ENVIRONMENT="${GITHUB_ENVIRONMENT:-production}"
+# OIDC subject prefix exactly as GitHub presents it. Repos with immutable subjects include the owner and repo IDs.
+# Get it with: gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq .sub_claim_prefix
+GITHUB_SUBJECT_PREFIX="${GITHUB_SUBJECT_PREFIX:-repo:khsoliman@7153088/terraform-azure-demo@1479589440}"
 LOCATION="${LOCATION:-eastus}"
 STATE_RG="${STATE_RG:-rg-tfstate-demo}"
 STATE_CONTAINER="${STATE_CONTAINER:-tfstate}"
@@ -48,7 +50,7 @@ echo "Subscription : $SUB_NAME ($SUBSCRIPTION_ID)"
 echo "Tenant       : $TENANT_ID"
 echo "Resource grp : $STATE_RG ($LOCATION) $([[ $RG_EXISTS == true ]] && echo '[existing]' || echo '[will create]')"
 echo "State        : $STATE_SA / $STATE_CONTAINER  (shared keys allowed: $ALLOW_SHARED_KEY)"
-echo "App          : $APP_NAME  ->  repo $GITHUB_REPO, environment $GITHUB_ENVIRONMENT"
+echo "App          : $APP_NAME  ->  $GITHUB_SUBJECT_PREFIX, environment $GITHUB_ENVIRONMENT"
 read -r -p "Continue? [y/N] " answer
 [[ "$answer" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
 
@@ -104,26 +106,32 @@ SP_OBJECT_ID="$(az ad sp show --id "$APP_ID" --query id -o tsv)"
 
 # ---------- 3. Federated credentials (GitHub OIDC) ----------
 add_fic() {
-  local name="$1" subject="$2"
-  if az ad app federated-credential list --id "$APP_ID" --query "[?name=='$name'] | [0].name" -o tsv | grep -q .; then
-    echo "   $name exists"
-    return
-  fi
-  if az ad app federated-credential create --id "$APP_ID" -o none --parameters "{
+  local name="$1" subject="$2" current params
+  params="{
     \"name\": \"$name\",
     \"issuer\": \"https://token.actions.githubusercontent.com\",
     \"subject\": \"$subject\",
     \"audiences\": [\"api://AzureADTokenExchange\"]
-  }"; then
+  }"
+  current="$(az ad app federated-credential list --id "$APP_ID" --query "[?name=='$name'] | [0].subject" -o tsv)"
+  if [[ "$current" == "$subject" ]]; then
+    echo "   $name exists"
+  elif [[ -n "$current" ]]; then
+    if az ad app federated-credential update --id "$APP_ID" --federated-credential-id "$name" --parameters "$params" -o none; then
+      echo "   $name updated -> $subject"
+    else
+      warn "could not update federated credential $name"
+    fi
+  elif az ad app federated-credential create --id "$APP_ID" --parameters "$params" -o none; then
     echo "   $name -> $subject"
   else
     warn "could not add federated credential $name"
   fi
 }
 echo ">> Federated credentials"
-add_fic "github-main"         "repo:${GITHUB_REPO}:ref:refs/heads/main"
-add_fic "github-pullrequest"  "repo:${GITHUB_REPO}:pull_request"
-add_fic "github-env-${GITHUB_ENVIRONMENT}" "repo:${GITHUB_REPO}:environment:${GITHUB_ENVIRONMENT}"
+add_fic "github-main"         "${GITHUB_SUBJECT_PREFIX}:ref:refs/heads/main"
+add_fic "github-pullrequest"  "${GITHUB_SUBJECT_PREFIX}:pull_request"
+add_fic "github-env-${GITHUB_ENVIRONMENT}" "${GITHUB_SUBJECT_PREFIX}:environment:${GITHUB_ENVIRONMENT}"
 
 # ---------- 4. Role assignments ----------
 assign() {
