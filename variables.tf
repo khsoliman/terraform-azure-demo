@@ -1,11 +1,17 @@
 variable "location" {
-  description = "Azure region for all resources."
+  description = "Azure region for all resources. Ignored when create_resource_group = false (the existing group's region is used)."
   type        = string
   default     = "eastus"
 }
 
+variable "create_resource_group" {
+  description = "true: Terraform creates resource_group_name. false: use an existing group (for example a restricted lab subscription)."
+  type        = bool
+  default     = true
+}
+
 variable "resource_group_name" {
-  description = "Resource group that holds the demo resources (created by Terraform)."
+  description = "Resource group that holds the demo resources."
   type        = string
   default     = "rg-tf-azure-demo"
 }

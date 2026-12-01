@@ -1,6 +1,6 @@
 output "resource_group_name" {
   description = "Resource group that holds the demo resources."
-  value       = azurerm_resource_group.demo.name
+  value       = local.rg_name
 }
 
 output "vm_ids" {

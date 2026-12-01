@@ -3,6 +3,10 @@
 location            = "eastus"
 resource_group_name = "rg-tf-azure-demo"
 
+# Restricted lab: deploy into the resource group the lab provides instead of creating one.
+# create_resource_group = false
+# resource_group_name   = "kml_rg_main-xxxxxxxx"
+
 # Your public IP, for example from: curl -s https://ifconfig.me
 allowed_source_cidr = "203.0.113.10/32"
 
