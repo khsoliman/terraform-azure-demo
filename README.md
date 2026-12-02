@@ -302,7 +302,7 @@ How they reach Terraform: the workflow maps them to environment variables (`TF_V
 | `vm_user` | `azureuser` | |
 | `ssh_public_key` | required | Password login is disabled |
 | `image` | Canonical `ubuntu-24_04-lts` `server` `latest` | |
-| `vms` | `{ "tf-test-01" = {} }` | Linux VMs. Per VM: `size` (`Standard_B2s`), `os_disk_type` (`Standard_LRS`) |
+| `vms` | `{ "tf-linux-01" = {} }` | Linux VMs. Per VM: `size` (`Standard_B2s`), `os_disk_type` (`Standard_LRS`) |
 | `windows_vms` | `{ "tf-win-01" = {} }` | Windows VMs, names max 15 characters, `{}` for none. Per VM: `size` (`Standard_D2s_v3`), `os_disk_type` |
 | `windows_admin_username` | `azureadmin` | Reserved names (administrator, admin, root, ...) are rejected by Azure |
 | `windows_admin_password` | none | Required when `windows_vms` is not empty; sensitive |

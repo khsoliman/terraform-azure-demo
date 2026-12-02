@@ -79,7 +79,7 @@ variable "vms" {
     os_disk_type = optional(string, "Standard_LRS")
   }))
   default = {
-    "tf-test-01" = {}
+    "tf-linux-01" = {}
   }
 }
 
